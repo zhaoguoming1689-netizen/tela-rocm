@@ -227,7 +227,15 @@ std::vector<float> encode_with_ctx(nn::Ctx& c, const Layout& model, const float*
 
 const float* upload_host_weights(nn::Ctx& c, const HostModel& model) {
   const nn::Workspace w = c.alloc_ws(model.weight_bytes, k_weights_align_bytes);
-  CUDA_CHECK(cudaMemcpyAsync(w.data, model.pinned->data(), model.weight_bytes, cudaMemcpyHostToDevice, c.stream));
+  const void* src = model.pinned->data();
+  void* dev_src = nullptr;
+  if (model.pinned->is_pinned() && cudaHostGetDevicePointer(&dev_src, const_cast<void*>(src), 0) == cudaSuccess &&
+      dev_src != nullptr) {
+    src = dev_src;
+  } else {
+    (void)cudaGetLastError();
+  }
+  CUDA_CHECK(cudaMemcpyAsync(w.data, src, model.weight_bytes, cudaMemcpyHostToDevice, c.stream));
   return static_cast<const float*>(w.data);
 }
 

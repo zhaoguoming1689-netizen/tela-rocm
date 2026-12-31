@@ -1,0 +1,492 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)
+          echo "Changed files:"
+          echo "$changed"
+          if echo "$changed" | grep -qE '^(native/|scripts/|\.github/actions/|\.github/workflows/(ci|cuda-compile|release)\.yml$)'; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: Static Lint & Python Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run premerge_gate --step lint (style_scan + perf_lint + self-tests + comfyui)
+        run: python3 scripts/premerge_gate.py --step lint
+
+  linux-cpu-tests:
+    name: Linux CPU Tests (GCC 13 · CUDA 13.4 · sm_86;89;120 Release + Spills)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux toolchain (g++-13, Ninja, CUDA 13.4, ffmpeg)
+        uses: ./.github/actions/install-apt
+        with:
+          add-toolchain-ppa: "true"
+          cuda-ubuntu-repo: ubuntu2204
+          packages: ninja-build ffmpeg g++-13 gcc-13 cuda-nvcc-13-4 cuda-cuobjdump-13-4 cuda-nvdisasm-13-4 cuda-cudart-dev-13-4 libcublas-dev-13-4 cuda-nvml-dev-13-4
+
+      - name: Configure Linux CUDA 13.4 toolchain env
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v g++-13 >/dev/null
+          /usr/local/cuda-13.4/bin/nvcc --version
+          /usr/local/cuda-13.4/bin/cuobjdump --version
+          /usr/local/cuda-13.4/bin/nvdisasm --version
+          echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-13.4/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
+        with:
+          prefix: tela-cuda-linux-cu134
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
+        id: cache-codec-gazer
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/codec_gazer
+          key: codec-gazer-ubuntu2204-${{ env.CC }}-${{ hashFiles('scripts/build_codec_gazer.sh', 'native/third_party/ffmpeg_gazer/ffmpeg-5.1.patch') }}
+
+      - name: Build CodecOPSD codec gazer (cache miss)
+        if: steps.cache-codec-gazer.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build_codec_gazer.sh "$RUNNER_TEMP/codec_gazer"
+
+      - name: Configure CMake (sm_86;89;120 Release + Werror)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats || true
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
+            -DTELA_TESTS=ON
+
+      - name: Configure CMake (all, Blackwell probe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S native -B build-all -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=all
+          grep -q 'TELA_HAVE_SM120_ARCH' build-all/compile_commands.json
+          grep -q '_120a\.cu' build-all/compile_commands.json
+          rm -rf build-all
+
+      - name: Build shipped binaries, shared libraries, and CPU tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Static SASS register spill audit (CUDA 13.4)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline_cu134.json --json build/spills.json
+
+      - name: Verify C11/C++20 SDK install & isolated consumer link/run
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_sdk_install.py --build build
+
+      - name: Run CPU tests (zero skips allowed, codec_gazer required)
+        shell: bash
+        env:
+          H3_REQUIRE_CODEC_GAZER: "1"
+        run: |
+          set -euo pipefail
+          python3 scripts/premerge_gate.py --step ctest-cpu --build build
+          if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -p MemoryMax=2G -- true >/dev/null 2>&1; then
+            TELA_EXPECT_MAX_RAM_BYTES=2147483648 systemd-run --user --scope -p MemoryMax=2G -- ./build/test_core_os --cgroup-only
+          else
+            echo "info: user cgroup v2 memory controller not delegated on this runner; synthetic cgroup v1/v2 suite already verified in -L cpu"
+          fi
+
+  linux-cpu-asan:
+    name: Linux CPU Tests (Clang 18 · ASan + LSan + UBSan)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux toolchain (clang-18, g++-13 host for NVCC, Ninja, CUDA 12.8, ffmpeg)
+        uses: ./.github/actions/install-apt
+        with:
+          cuda-ubuntu-repo: ubuntu2404
+          packages: ninja-build ffmpeg clang-18 g++-13 gcc-13 libstdc++-14-dev cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
+
+      - name: Configure Clang 18 + CUDA 12.8 toolchain env
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang++-18 --version
+          g++-13 --version
+          /usr/local/cuda-12.8/bin/nvcc --version
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CC=clang-18" >> "$GITHUB_ENV"
+          echo "CXX=clang++-18" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
+        with:
+          prefix: tela-ci-asan-linux-clang18-cu128
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
+        id: cache-codec-gazer
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/codec_gazer
+          key: codec-gazer-ubuntu2404-${{ env.CC }}-${{ hashFiles('scripts/build_codec_gazer.sh', 'native/third_party/ffmpeg_gazer/ffmpeg-5.1.patch') }}
+
+      - name: Build CodecOPSD codec gazer (cache miss)
+        if: steps.cache-codec-gazer.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CC=gcc-13 scripts/build_codec_gazer.sh "$RUNNER_TEMP/codec_gazer"
+
+      - name: Configure CMake (Clang 18 ASan + UBSan on C/C++ host code, g++-13 NVCC host)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats || true
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DTELA_SANITIZER=asan \
+            -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
+            -DTELA_TESTS=ON
+
+      - name: Build CPU test targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel --target tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:protect_shadow_gap=0:detect_stack_use_after_return=1:strict_string_checks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          LSAN_OPTIONS: suppressions=scripts/lsan.supp
+          H3_REQUIRE_CODEC_GAZER: "1"
+        run: |
+          set -euo pipefail
+          python3 scripts/premerge_gate.py --step ctest-cpu --build build
+
+  linux-cpu-tsan:
+    name: Linux CPU Tests (GCC 13 · ${{ matrix.label }})
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "TSan CPU Suite"
+            step: "ctest-cpu"
+            extra_args: ""
+          - label: "TSan 5x MT Stress"
+            step: "ctest-mt"
+            extra_args: "--repeat 5"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8, ffmpeg)
+        uses: ./.github/actions/install-apt
+        with:
+          cuda-ubuntu-repo: ubuntu2404
+          packages: ninja-build ffmpeg g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
+
+      - name: Configure GCC 13 + CUDA 12.8 toolchain env
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v g++-13 >/dev/null
+          /usr/local/cuda-12.8/bin/nvcc --version
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
+        with:
+          prefix: tela-ci-tsan-linux-gcc13-cu128
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      - name: Configure CMake (TSan on C/C++ host code)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats || true
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DTELA_SANITIZER=tsan \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
+            -DTELA_TESTS=ON
+
+      - name: Build CPU test targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel --target tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Run ${{ matrix.label }} under TSan
+        shell: bash
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          set -euo pipefail
+          python3 scripts/premerge_gate.py --step "${{ matrix.step }}" --build build ${{ matrix.extra_args }}
+
+  windows-cpu-tests:
+    name: Windows CPU Tests (MSVC · CUDA 13.4 · sm_86;89;120 Release + DLLs)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Windows fast build environment
+        uses: ./.github/actions/setup-windows-fast
+        with:
+          include-cuda: "true"
+
+      - name: Install Windows CUDA 13.4 Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_cu134_windows_network.exe"
+          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 13.4 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
+          $dllDir = "$cudaPath\bin\x64"
+          foreach ($dll in @("cudart64_13.dll", "cublasLt64_13.dll")) {
+            if (-not (Test-Path "$dllDir\$dll")) { throw "Expected CUDA runtime DLL not found at $dllDir\$dll" }
+          }
+          & "$cudaPath\bin\nvcc.exe" --version
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V13_4=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "$dllDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install ffmpeg (for media, serve RGBA mask, and sampler tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installed = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            choco install ffmpeg --no-progress --yes
+            if ($LASTEXITCODE -eq 0) { $installed = $true; break }
+            Write-Warning "choco install ffmpeg attempt $attempt failed, retrying in 15s..."
+            Start-Sleep -Seconds 15
+          }
+          if (-not $installed) { throw "Failed to install ffmpeg via Chocolatey" }
+          $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+          $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+          $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
+          (Split-Path -Parent $ffmpeg) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & $ffmpeg -version
+          & $ffprobe -version
+
+      - name: Setup MSVC 2022 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1, Windows)
+        id: cache-codec-gazer
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/codec_gazer
+          key: codec-gazer-windows-msvc-${{ hashFiles('scripts/build_codec_gazer.sh', 'native/third_party/ffmpeg_gazer/ffmpeg-5.1.patch') }}
+
+      - name: Build CodecOPSD codec gazer (cache miss, Windows)
+        if: steps.cache-codec-gazer.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          MSYSTEM: MSYS
+          MSYS2_PATH_TYPE: inherit
+          CHERE_INVOKING: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $prefix = ($env:RUNNER_TEMP -replace '\\', '/') + "/codec_gazer"
+          & C:\msys64\usr\bin\bash.exe -lc "set -euo pipefail; (command -v make >/dev/null && command -v patch >/dev/null) || pacman -Sy --noconfirm --needed make patch; scripts/build_codec_gazer.sh '$prefix'"
+          if ($LASTEXITCODE -ne 0) { throw "build_codec_gazer.sh failed with exit code $LASTEXITCODE" }
+
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
+        with:
+          prefix: tela-cuda-win-cu134
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      - name: Configure CMake (MSVC · CUDA 13.4 · sm_86;89;120 Release + Werror)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats || true
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
+            -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
+            -DTELA_TESTS=ON
+
+      - name: Build DLLs, CLI apps, and CPU test targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Verify C11/C++20 SDK install & isolated consumer link/run (Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/check_sdk_install.py --build build
+
+      - name: Run CPU tests + driverless doctor smoke (zero skips allowed, codec gazer required)
+        shell: bash
+        env:
+          H3_REQUIRE_CODEC_GAZER: "1"
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
+          cg_bin="$(cygpath -u "$RUNNER_TEMP")/codec_gazer/bin"
+          set +e
+          doctor_json="$(PATH="${cg_bin}:$PATH" ./build/tela.exe doctor --json)"
+          doctor_rc=$?
+          set -e
+          echo "$doctor_json"
+          if [[ "$doctor_rc" -ne 0 && "$doctor_rc" -ne 1 ]]; then
+            echo "error: tela.exe doctor --json exited unexpectedly with code $doctor_rc" >&2
+            exit "$doctor_rc"
+          fi
+          grep -q '"codec_gazer": true' <<< "$doctor_json"
+          grep -q '"cuda_toolkit": "13.4"' <<< "$doctor_json"
+          grep -q '"l2_hints": true' <<< "$doctor_json"

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
@@ -67,7 +68,8 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
     stop_workers();
     threads_ = 1;
     stop_ = false;
-    perf::state().note(note_tag_.c_str(), "worker_thread_failed");
+    const std::string detail = note_tag_ + ": worker_thread_failed";
+    perf::state().note("uploader_worker_thread_failed", detail.c_str());
   }
 }
 
@@ -78,7 +80,11 @@ bool PinnedUploader::ensure_gpu() {
   gpu_init_attempted_ = true;
   const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
   auto fail = [&](const char* reason, bool clear) {
-    perf::state().note(note_tag_.c_str(), reason);
+    const std::string detail = note_tag_ + ": " + reason;
+    perf::state().note("uploader_unpinned", detail.c_str());
+    std::fprintf(stderr, "[tela:uploader] tag=%s pinned=0 reason=%s slot_bytes=%zu\n", note_tag_.c_str(), reason,
+                 slot_bytes_);
+    std::fflush(stderr);
     if (clear) clear_gpu_buffers();
     return false;
   };
@@ -93,6 +99,8 @@ bool PinnedUploader::ensure_gpu() {
     return fail("pinned_alloc_failed", true);
   }
   ready_.store(true, std::memory_order_release);
+  std::fprintf(stderr, "[tela:uploader] tag=%s pinned=1 slot_bytes=%zu\n", note_tag_.c_str(), slot_bytes_);
+  std::fflush(stderr);
   return true;
 }
 
@@ -275,6 +283,18 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
   if (!ensure_gpu()) {
+    if (!fallback_logged_.exchange(true, std::memory_order_acq_rel)) {
+      std::size_t total = 0, max_copy = 0, file_copies = 0;
+      for (const DevCopy& c : copies) {
+        total += c.src.bytes;
+        max_copy = std::max(max_copy, c.src.bytes);
+        if (c.src.file) ++file_copies;
+      }
+      std::fprintf(stderr,
+                   "[tela:uploader] fallback tag=%s copies=%zu bytes=%zu max_copy=%zu file_copies=%zu memory=pageable\n",
+                   note_tag_.c_str(), copies.size(), total, max_copy, file_copies);
+      std::fflush(stderr);
+    }
     bool needs_sync = false;
     for (std::size_t idx : order) {
       const DevCopy& c = copies[idx];

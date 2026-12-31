@@ -10,9 +10,11 @@
 #include <cuda_fp16.h>
 
 #include <atomic>
-#include <cmath>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+
+#include <cmath>
 #include <stdexcept>
 #include <type_traits>
 
@@ -58,12 +60,8 @@ struct PvF16 {
           ldsm4_t(b[nxt], v + swizzle_xor8(16 * kk + key, 2 * (dp + 1) + half, 256));
         else if (kk + 1 < 4)
           ldsm4_t(b[nxt], v + swizzle_xor8(16 * (kk + 1) + key, half, 256));
-#if defined(TELA_ROCM)
-        mma_f16_x2(o[2 * dp], o[2 * dp + 1], a[kk], b[cur][0], b[cur][1], b[cur][2], b[cur][3]);
-#else
         mma_f16(o[2 * dp], a[kk], b[cur][0], b[cur][1]);
         mma_f16(o[2 * dp + 1], a[kk], b[cur][2], b[cur][3]);
-#endif
       }
     }
   }
@@ -309,23 +307,26 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   const uint32_t base = to_smem(smem);
 
   static_assert(threads % 128 == 0, "the copy offsets assume a multiple of 128 threads");
+  static_assert(block_rows * head_dim + 2 * block_rows * int(sizeof(float)) <= S::bytes,
+                "q8 + qscale + qsink must fit inside stage smem");
 
   tela::kernels::pdl_wait();
 
   if constexpr (!k_fp8) {
     const int warp = tid >> 5, gid = lane >> 2, t4 = lane & 3;
     const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
+    const int kv_h = (p.kv_heads < p.heads) ? (h / (p.heads / p.kv_heads)) : h;
     uint32_t qa[4][4];
-    float qs[2];
-    if (!load_q_stage<warps, false>(p, smem, h, row0, warp, lane, gid, qa, qs)) return;
+    float qs[2], eff_sink[2] = {0.f, 0.f};
+    if (!load_q_stage<warps, false, true>(p, smem, h, kv_h, row0, warp, lane, gid, qa, qs, eff_sink)) return;
     const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
     qs[0] = fmaxf(qs[0], 0.f);
     qs[1] = fmaxf(qs[1], 0.f);
 
-    const char* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * k_bytes;
-    const char* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * Pv::v_bytes;
-    const float2* ksg = p.ops.k_scale + std::size_t(h) * p.tiles * tile;
-    const float* vpg = Pv::has_tile_v ? p.ops.v_peak + std::size_t(h) * p.tiles * head_dim : nullptr;
+    const char* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(kv_h) * p.tiles * k_bytes;
+    const char* vg = static_cast<const char*>(p.ops.v) + std::size_t(kv_h) * p.tiles * Pv::v_bytes;
+    const float2* ksg = p.ops.k_scale + std::size_t(kv_h) * p.tiles * tile;
+    const float* vpg = Pv::has_tile_v ? p.ops.v_peak + std::size_t(kv_h) * p.tiles * head_dim : nullptr;
     const uint32_t kdst = swizzle_xor8(tid >> 3, tid & 7, head_dim), vdst = k_bytes + Pv::v_dst(tid);
     const std::ptrdiff_t start_tile = p.reverse_kv ? (p.tiles - 1) : 0;
     const std::ptrdiff_t step_dir = p.reverse_kv ? -1 : 1;
@@ -356,11 +357,20 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       if (j < p.tiles) issue(j);
       cp_commit();
     }
-    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    constexpr float k_sink_init_l = std::is_same_v<Pv, PvF16> ? 0.25f : 63.75f;
+    const bool has_sinks = (p.sinks != nullptr);
+    float m[2] = {
+        has_sinks ? ((live_q & 1u) ? eff_sink[0] : (std::is_same_v<Pv, PvF16> ? 1e30f : -INFINITY)) : -INFINITY,
+        has_sinks ? ((live_q & 2u) ? eff_sink[1] : (std::is_same_v<Pv, PvF16> ? 1e30f : -INFINITY)) : -INFINITY,
+    };
+    float l[2] = {
+        (has_sinks && (live_q & 1u)) ? k_sink_init_l : 0.f,
+        (has_sinks && (live_q & 2u)) ? k_sink_init_l : 0.f,
+    };
     float o[16][4];
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
-    float c[2] = {-INFINITY, -INFINITY};
+    float c[2] = {m[0], m[1]};
     int slot = 0, next = stages - 1;
     for (int j = 0; j < p.tiles; ++j) {
       cp_wait<stages - 2>();
@@ -415,8 +425,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     }
     cp_wait<0>();
     tela::kernels::pdl_launch_dependents();
-    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-                                     [&](int d) { return Pv::v_scale2(p.ops, h, d); });
+    store_dense_output<true, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+                                    [&](int d) { return Pv::v_scale2(p.ops, kv_h, d); });
     return;
   }
 
@@ -431,22 +441,33 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       p.q_blocks_div.divmod(std::uint32_t(meta[0]), h_u, qb_u);
       meta[1] = int(h_u);
       meta[2] = int(qb_u) * block_rows;
+      meta[3] = (p.kv_heads < p.heads) ? (int(h_u) / (p.heads / p.kv_heads)) : int(h_u);
     }
     __syncthreads();
-    const int h_init = meta[1], warp_init = tid >> 5, row0_init = meta[2] + warp_init * 16;
+    const int h_init = meta[1], kv_h_init = meta[3], warp_init = tid >> 5, row0_init = meta[2] + warp_init * 16;
 
     uint32_t qa[4][4];
-    float qs[2];
-    if (!load_q_stage<warps, true>(p, smem, h_init, row0_init, warp_init, lane, lane >> 2, qa, qs)) {
+    float qs[2], eff_sink[2] = {0.f, 0.f};
+    if (!load_q_stage<warps, true, true>(p, smem, h_init, kv_h_init, row0_init, warp_init, lane, lane >> 2, qa, qs,
+                                         eff_sink)) {
       const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
       if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
       continue;
     }
-    float m[2] = {qs[0] >= 0.f ? -INFINITY : 1e30f, qs[1] >= 0.f ? -INFINITY : 1e30f};
+    const bool has_sinks = (p.sinks != nullptr);
+    const bool live0 = qs[0] >= 0.f, live1 = qs[1] >= 0.f;
+    float m[2] = {
+        live0 ? (has_sinks ? eff_sink[0] : -INFINITY) : 1e30f,
+        live1 ? (has_sinks ? eff_sink[1] : -INFINITY) : 1e30f,
+    };
+    float l[2] = {
+        (has_sinks && live0) ? 64.f : 0.f,
+        (has_sinks && live1) ? 64.f : 0.f,
+    };
     qs[0] = fmaxf(qs[0], 0.f);
     qs[1] = fmaxf(qs[1], 0.f);
 
-    int tile_off = h_init * p.tiles + (p.reverse_kv ? (p.tiles - 1) : 0);
+    int tile_off = kv_h_init * p.tiles + (p.reverse_kv ? (p.tiles - 1) : 0);
     auto issue = [&](int slot) {
       constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
       const std::size_t toff = std::size_t(tile_off);
@@ -482,7 +503,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       cp_commit();
     }
 
-    float l[2] = {0.f, 0.f};
     float o[16][4];
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
@@ -509,30 +529,47 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     }
     if (acc_n > 0) flush_f16(o16, o);
     cp_wait<0>();
-    const int h_ep = meta[1], row0_ep = meta[2] + (tid >> 5) * 16;
     const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+    const int h_ep = meta[1], kv_h_ep = meta[3], row0_ep = meta[2] + (tid >> 5) * 16;
     if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
-    store_dense_output<false, false, true>(o, l, row0_ep, lane >> 2, lane & 3, h_ep, p.rows, p.src.queries, p.out_heads,
-                                           p.order, p.out, [&](int d) { return Pv::v_scale2(p.ops, h_ep, d); });
+    store_dense_output<true, false, true>(o, l, row0_ep, lane >> 2, lane & 3, h_ep, p.rows, p.src.queries, p.out_heads,
+                                          p.order, p.out, [&](int d) { return Pv::v_scale2(p.ops, kv_h_ep, d); });
     if (next_tile < p.total_tiles) __syncthreads();
   }
 }
 
-#if defined(TELA_ROCM)
+template <class Pv, int warps, int stages>
+void launch(Params p, bool allow_tma, cudaStream_t stream) {
+  if constexpr (std::is_same_v<Pv, PvFp8> && warps == 4 && stages == 2) {
+    if (allow_tma && tela::kernels::device_has_fp4() && detail::try_launch_dense_fp8_tma_120a(p, stream)) return;
+  }
+  (void)allow_tma;
+  constexpr int bytes = Smem<Pv, stages>::total_bytes;
+  configure_smem<attend_dense<Pv, warps, stages>>(bytes);
+  p.q_blocks = div_up(p.rows, warps * 16);
+  p.total_tiles = p.q_blocks * p.heads;
+  p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
+  if (p.total_tiles <= 0) return;
+  if constexpr (!std::is_same_v<Pv, PvFp8>) {
+    const dim3 grid(std::uint32_t(p.q_blocks), std::uint32_t(p.heads));
+    CUDA_CHECK(tela::kernels::pdl_launch(attend_dense<Pv, warps, stages>, grid, dim3(warps * 32), bytes, stream,
+                                         tela::kernels::device_supports_pdl(), p));
+    return;
+  }
+  const int max_ctas = tela::kernels::device_sm_count() * min_ctas<Pv, warps, stages>;
+  dim3 grid(std::uint32_t(p.total_tiles));
+  if (p.ops.k_sum != nullptr && p.total_tiles > max_ctas) {
+    p.tile_counter = reinterpret_cast<std::uint32_t*>(p.ops.k_sum);
+    CUDA_CHECK(cudaMemsetAsync(p.tile_counter, 0, sizeof(std::uint32_t), stream));
+    grid = dim3(std::uint32_t(max_ctas));
+  } else {
+    p.tile_counter = nullptr;
+  }
+  CUDA_CHECK(tela::kernels::pdl_launch(attend_dense<Pv, warps, stages>, grid, dim3(warps * 32), bytes, stream,
+                                       tela::kernels::device_supports_pdl(), p));
+}
 
-struct RocmDenseSmem {
-  union {
-    struct {
-      alignas(128) std::int8_t k[64][144];     // 9,216 B (36 banks -> 0 bank conflict)
-      alignas(16) float2 ks[64];               // 512 B
-    } k;
-    alignas(128) _Float16 v_t[4][128][24];     // 24,576 B (48 B/行 = 16B 对齐 12 bank，配 d ^ ((d>>3)&3) 读写全 128b 零冲突，2 blocks/CU = 8 waves/SIMD)
-    struct {
-      alignas(128) std::int8_t q8[8][16][128]; // 16,384 B
-      alignas(16) float qscale[8][16];         // 512 B
-    } q;
-  };
-};
+#if defined(TELA_ROCM)
 
 __device__ __forceinline__ int rocm_dense_v_swiz_d(int d) {
   return d ^ ((d >> 3) & 3);
@@ -563,6 +600,21 @@ __device__ __forceinline__ float rocm_dense_fmax(float a, float b) {
   return fmaxf(a, b);
 #endif
 }
+
+// ---- ported from 0.6.1-rocm.1: RDNA4/3 int8 attention kernel ----
+struct RocmDenseSmem {
+  union {
+    struct {
+      alignas(128) std::int8_t k[64][144];     // 9,216 B (36 banks -> 0 bank conflict)
+      alignas(16) float2 ks[64];               // 512 B
+    } k;
+    alignas(128) _Float16 v_t[4][128][24];     // 24,576 B (48 B/行 = 16B 对齐 12 bank，配 d ^ ((d>>3)&3) 读写全 128b 零冲突，2 blocks/CU = 8 waves/SIMD)
+    struct {
+      alignas(128) std::int8_t q8[8][16][128]; // 16,384 B
+      alignas(16) float qscale[8][16];         // 512 B
+    } q;
+  };
+};
 
 #if defined(__gfx1201__) || defined(__gfx1200__)
 __global__ void __launch_bounds__(256, 4) attend_dense_rocm_gfx12(const Params p) {
@@ -1400,46 +1452,16 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int q
 }
 
 #endif
-
-template <class Pv, int warps, int stages>
-void launch(Params p, cudaStream_t stream) {
-  if constexpr (std::is_same_v<Pv, PvFp8> && warps == 4 && stages == 2) {
-    if (tela::kernels::device_has_fp4() && detail::try_launch_dense_fp8_tma_120a(p, stream)) return;
-  }
-  constexpr int bytes = Smem<Pv, stages>::total_bytes;
-  configure_smem<attend_dense<Pv, warps, stages>>(bytes);
-  p.q_blocks = div_up(p.rows, warps * 16);
-  p.total_tiles = p.q_blocks * p.heads;
-  p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
-  if (p.total_tiles <= 0) return;
-  if constexpr (!std::is_same_v<Pv, PvFp8>) {
-    const dim3 grid(std::uint32_t(p.q_blocks), std::uint32_t(p.heads));
-    CUDA_CHECK(tela::kernels::pdl_launch(attend_dense<Pv, warps, stages>, grid, dim3(warps * 32), bytes, stream,
-                                         tela::kernels::device_supports_pdl(), p));
-    return;
-  }
-  const int max_ctas = tela::kernels::device_sm_count() * min_ctas<Pv, warps, stages>;
-  dim3 grid(std::uint32_t(p.total_tiles));
-  if (p.ops.k_sum != nullptr && p.total_tiles > max_ctas) {
-    p.tile_counter = reinterpret_cast<std::uint32_t*>(p.ops.k_sum);
-    CUDA_CHECK(cudaMemsetAsync(p.tile_counter, 0, sizeof(std::uint32_t), stream));
-    grid = dim3(std::uint32_t(max_ctas));
-  } else {
-    p.tile_counter = nullptr;
-  }
-  CUDA_CHECK(tela::kernels::pdl_launch(attend_dense<Pv, warps, stages>, grid, dim3(warps * 32), bytes, stream,
-                                       tela::kernels::device_supports_pdl(), p));
-}
-
 }
 
 #if !defined(TELA_HAVE_SM120_ARCH)
 Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
-void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t) {
+void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t,
+                            bool) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
-                        __nv_bfloat16*, cudaStream_t, int, int) {
+                        __nv_bfloat16*, cudaStream_t, int, int, bool) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
@@ -1448,14 +1470,21 @@ void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t)
 #endif
 
 Shape pick_shape(Path path, const Device& device) {
+#if defined(TELA_ROCM)
+  // ROCm reports a large sharedMemPerMultiprocessor on RDNA, but the per-block
+  // dynamic shared memory ceiling is 64 KiB; clamp so 3-stage tiles are not picked.
+  const std::size_t smem = std::min<std::size_t>(device.smem_per_sm, 65536);
+#else
+  const std::size_t smem = device.smem_per_sm;
+#endif
   switch (path) {
     case Path::mma_int8_f16:
-      return device.smem_per_sm >= Smem<PvF16, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
+      return smem >= Smem<PvF16, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp8:
-      if (device.smem_per_sm >= 2 * (Smem<PvFp8, 2>::total_bytes + 1024)) return Shape{4, 2};
-      return device.smem_per_sm >= Smem<PvFp8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 2};
+      if (smem >= 2 * (Smem<PvFp8, 2>::total_bytes + 1024)) return Shape{4, 2};
+      return smem >= Smem<PvFp8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 2};
     case Path::mma_int8:
-      return device.smem_per_sm >= Smem<PvInt8, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
+      return smem >= Smem<PvInt8, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
       return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
   }
@@ -1463,60 +1492,96 @@ Shape pick_shape(Path path, const Device& device) {
 }
 
 template <class Pv>
-void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
+void dispatch(const Params& p, Shape shape, bool allow_tma, cudaStream_t stream) {
   switch (shape.warps * 10 + shape.stages) {
     case 42:
-      if constexpr (!std::is_same_v<Pv, PvF16>) return launch<Pv, 4, 2>(p, stream);
+      if constexpr (!std::is_same_v<Pv, PvF16>) return launch<Pv, 4, 2>(p, allow_tma, stream);
       break;
-    case 43: return launch<Pv, 4, 3>(p, stream);
-    case 82: return launch<Pv, 8, 2>(p, stream);
-    case 83: return launch<Pv, 8, 3>(p, stream);
+    case 43: return launch<Pv, 4, 3>(p, allow_tma, stream);
+    case 82: return launch<Pv, 8, 2>(p, allow_tma, stream);
+    case 83: return launch<Pv, 8, 3>(p, allow_tma, stream);
     case 122:
-      if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 2>(p, stream);
-      return launch<Pv, 4, 2>(p, stream);
+      if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 2>(p, allow_tma, stream);
+      return launch<Pv, 4, 2>(p, allow_tma, stream);
     case 123:
-      if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 3>(p, stream);
-      return launch<Pv, 4, 2>(p, stream);
+      if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 3>(p, allow_tma, stream);
+      return launch<Pv, 4, 2>(p, allow_tma, stream);
   }
   throw std::runtime_error("dense attention: no kernel for " + std::to_string(shape.warps) + " warps x " +
                            std::to_string(shape.stages) + " stages");
 }
 
-void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows) {
+void run_dense_kernel(DenseKernel kernel, const Source& src, const std::int32_t* order, int rows, int heads,
+                      const DenseOperands& ops, Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
+                      int kv_rows, int kv_heads, const float* sinks, bool center_v) {
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
+  const int eff_kv_heads = kv_heads > 0 ? kv_heads : heads;
+  if (eff_kv_heads <= 0 || (heads % eff_kv_heads) != 0)
+    throw std::runtime_error("dense attention: heads must be divisible by kv_heads");
   auto make_params = [&](float pv_tau) {
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;
-    return Params{src, order, ops, rows, div_up(eff_kv, tile), heads, eff_out_heads, out, pv_tau, pv_eps, true,
-                  nullptr, 0, 0, {}};
+    return Params{src, order, ops, rows, div_up(eff_kv, tile), heads, eff_out_heads, eff_kv_heads, out, sinks, pv_tau,
+                  pv_eps, true, nullptr, 0, 0, {}};
   };
-  switch (path) {
-    case Path::mma_int8_f16: {
+  switch (kernel) {
+    case DenseKernel::none:
+      throw std::runtime_error("dense attention: unsupported kernel configuration");
+    case DenseKernel::int8_f16: {
 #if defined(TELA_ROCM)
-      if (is_rdna34_device()) {
+      if (is_rdna34_device() && sinks == nullptr && eff_kv_heads == heads &&
+          (out_heads <= 0 || out_heads == heads) && !center_v) {
         const Params p = make_params(PvF16::pv_tau);
-        const dim3 grid((p.rows + 127) / 128, p.heads);
+        const dim3 grid((rows + 127) / 128, heads);
         attend_dense_rocm_gfx12<<<grid, 256, 0, stream>>>(p);
         CUDA_CHECK(cudaGetLastError());
         return;
       }
 #endif
-      return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, stream);
+      return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, false, stream);
     }
-    case Path::mma_fp8: return dispatch<PvFp8>(make_params(PvFp8::pv_tau), shape, stream);
-    case Path::mma_int8: return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, stream);
-    case Path::mma_fp4:
+    case DenseKernel::fp8:
+      return dispatch<PvFp8>(make_params(PvFp8::pv_tau), shape, false, stream);
+    case DenseKernel::fp8_tma_120a:
+      return dispatch<PvFp8>(make_params(PvFp8::pv_tau), shape, true, stream);
+    case DenseKernel::int8:
+      return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, false, stream);
+    case DenseKernel::fp4_120a:
       return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads,
-                                eff_kv);
+                                eff_kv, center_v && (sinks == nullptr));
   }
+}
+
+void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows, int kv_heads,
+               const float* sinks, bool center_v) {
+  const Device dev{.sms = 0,
+                   .smem_per_sm = 0,
+                   .l2 = 0,
+                   .has_fp8 = tela::kernels::device_has_fp8(),
+                   .has_fp4 = tela::kernels::device_has_fp4()};
+  Args probe{};
+  probe.rows = rows;
+  probe.heads = heads;
+  probe.kv_rows = kv_rows;
+  probe.kv_heads = kv_heads;
+  probe.sinks = sinks;
+  probe.center_v = center_v;
+  probe.path = path;
+  const DenseKernel kernel = pick_dense_kernel(dev, probe);
+  if (path == Path::mma_fp4 && kernel != DenseKernel::fp4_120a) {
+    throw std::runtime_error(
+        "attn::run_dense: mma_fp4 operands cannot be routed to non-fp4 kernel; use attend() or pick_dense_kernel()");
+  }
+  run_dense_kernel(kernel, src, order, rows, heads, ops, shape, out, stream, out_heads, kv_rows, kv_heads, sinks,
+                   center_v);
 }
 
 #if defined(TELA_ROCM)
 bool rocm_bf16_attn_enabled() {
   static const int env_mode = []() {
     const char* env = std::getenv("TELA_ATTN_BF16");
-    if (!env || env[0] == '\0') return -1;  // RDNA4 (gfx1201/gfx1200) 默认开启，RDNA3 默认走 INT8/FP16 路径
+    if (!env || env[0] == 0) return -1;
     if (env[0] == '0' || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return 0;
     return 1;
   }();
@@ -1557,3 +1622,4 @@ void run_dense_bf16_rocm(const Source& src, const std::int32_t* order, int q_row
 #endif
 
 }
+

@@ -19,8 +19,8 @@
 
 namespace tela {
 
-inline constexpr std::size_t k_wddm_max_grow_chunk_bytes = std::size_t(2) << 20;
-inline constexpr std::size_t k_wddm_static_grow_chunk_bytes = std::size_t(32) << 20;
+inline constexpr std::size_t k_wddm_max_grow_chunk_bytes = std::size_t(128) << 20;
+inline constexpr std::size_t k_wddm_static_grow_chunk_bytes = std::size_t(128) << 20;
 inline constexpr std::size_t k_wddm_regrow_cushion_bytes = std::size_t(64) << 20;
 inline constexpr int k_wddm_unmap_settle_ms = 5;
 
@@ -40,6 +40,9 @@ constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::
     const std::size_t cap =
         raw_cap >= granularity_bytes ? (raw_cap / granularity_bytes) * granularity_bytes : granularity_bytes;
     if (step > cap) step = cap;
+    // ROCm WDDM: each 2MB hipMemCreate+hipMemMap costs ~160ms, so granularity-sized
+    // growth maps ~10GB in 15+ minutes. Map in large capped chunks instead.
+    if (chunk_bytes == 0 && step < cap) step = cap;
   }
   return step;
 }
@@ -86,7 +89,7 @@ class Heap {
   std::size_t host_shadow_bytes() const noexcept;
   PinnedUploader* stream_uploader() const noexcept { return uploader_.get(); }
   void reserve_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail);
-  void pin_host_tail(std::size_t from_bytes);
+  void pin_host_tail(std::size_t from_bytes, std::size_t slice_bytes = cuda::k_pin_slice_bytes);
   void unpin_host() noexcept;
   void align_granularity();
   void reset();
@@ -141,7 +144,7 @@ class Heap {
                    bool is_nothrow = true);
   void clear_allocations() noexcept;
   void unpin_shadow() noexcept;
-  void apply_pin_tail(std::size_t from_bytes, std::size_t end);
+  void apply_pin_tail(std::size_t from_bytes, std::size_t end, std::size_t slice_bytes = cuda::k_pin_slice_bytes);
   void enter_fallback();
   void maybe_settle_wddm_regrow(std::size_t need_bytes) noexcept;
   VmmChunk map_chunk_with_settle(std::uintptr_t address, std::size_t size);

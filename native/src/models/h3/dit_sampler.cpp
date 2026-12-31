@@ -21,6 +21,7 @@
 #include "models/h3/dit_spectral.h"
 #include "models/common/spectral_kernels.h"
 #include "models/h3/kernels/dit_embed.h"
+#include "models/h3/kernels/dwd_kernels.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -126,7 +127,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
     }
   }
   upload(b.curve_t, t, stream);
-  embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream);
+  embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream, model.weights.curve_dim);
   upload(b.ranges, ranges, stream);
   if (b.row_mod) upload(b.row_mod, row_mod, stream);
   if (b.video_head_t) upload(b.video_head_t, video_head_t, stream);
@@ -729,6 +730,8 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
   const int q_base = q2k > 0 ? q2k : l2_default;
   if (fused_quant && auto_qkv && q4k > 0 && q4k != l2_default) add(q4k, 1, false, false, RingMode::block);
   if (fused_quant && auto_qkv && q2k > 0 && q2k != l2_default && q2k != q4k) add(q2k, 1, false, false, RingMode::block);
+  if (has_block_branch) add(l2_default, 1, true, false, RingMode::block);
+  if (has_block_branch && fused_quant && l2_default != 0) add(0, 1, true, false, RingMode::block);
   if (has_block_branch) add(q_base, 1, true, false, RingMode::block);
   if (fused_quant && auto_qkv && q4k > 0 && q4k != q_base) add(q4k, 1, has_block_branch, false, RingMode::linear_2slot);
   add(q_base, 1, has_block_branch, false, RingMode::linear_2slot);
@@ -817,9 +820,11 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   const int local_heads = heads / model.tp_size;
   const int inner = local_heads * head_dim;
   const bool has_control = request != nullptr && !request->control_latent.empty();
+  const int adaln_rank = model.weights.curve_dim > 0 ? model.weights.curve_dim : model::curve_dim;
   b = {};
   b.timesteps = s.timesteps;
   b.range_count = s.range_count;
+  b.curve_dim = adaln_rank;
   b.step_ranges_cap = s.step_ranges_cap;
   b.swiglu_chunk = sc.swiglu_chunk;
   b.swiglu_quant = sc.swiglu_quant;
@@ -851,10 +856,11 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.res_prev2, s.hist >= 2 ? s.floats : 0, setup, head);
   slots.add(b.text, std::size_t(s.text) * hidden, setup, head);
   slots.add(b.rope, std::size_t(s.rows) * 3 * rope_freqs * 4, setup, head);
-  slots.add(b.curve, std::size_t(s.steps) * s.timesteps * curve_dim, setup, head);
+  slots.add(b.curve, std::size_t(s.steps) * s.timesteps * b.curve_dim, setup, head);
   slots.add(b.ranges, std::size_t(s.steps) * s.range_count, setup, head);
-  slots.add(b.step_curve, std::size_t(s.timesteps) * curve_dim, setup, head);
+  slots.add(b.step_curve, std::size_t(s.timesteps) * b.curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(s.step_ranges_cap), setup, head);
+  slots.add(b.step_sigma, 1, setup, head);
   if (s.use_row_mod) {
     b.row_mod_stride = s.rows;
     slots.add(b.row_mod, std::size_t(s.steps) * s.rows, setup, head);
@@ -1085,6 +1091,32 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
   const std::span<const std::size_t> block_span =
       out.has_blocks ? std::span<const std::size_t>(block_vmm) : std::span<const std::size_t>{};
   out.picked = vram::pick(out.budget, block_span, out.opts, k_pcie_gbps, blk_ms);
+  if (const char* fm = std::getenv("TELA_FORCE_DIT_MODE")) {
+    int k = std::atoi(fm);
+    if (const char* comma = std::strchr(fm, ',')) k = shape.rows > 65536 ? std::atoi(comma + 1) : std::atoi(fm);
+    if (k >= 0 && std::size_t(k) < out.opts.size()) {
+      const std::span<const vram::Option> one(&out.opts[std::size_t(k)], 1);
+      vram::Pick p2 = vram::pick(out.budget, block_span, one, k_pcie_gbps, blk_ms);
+      if (p2.index >= 0) { p2.index = k; out.picked = p2; }
+      else if (std::size_t(k + 1) < out.opts.size()) {
+        const std::span<const vram::Option> one2(&out.opts[std::size_t(k + 1)], 1);
+        vram::Pick p3 = vram::pick(out.budget, block_span, one2, k_pcie_gbps, blk_ms);
+        if (p3.index >= 0) { p3.index = k + 1; out.picked = p3; }
+      }
+    }
+  }
+  if (record_notes) {
+    std::size_t bvm = 0; for (std::size_t z : branch_vmm) bvm += z;
+    log("dit_plan", std::format("has_block_branch={} has_blocks={} branch_used_mib={:.1f} nonblock_mib={:.1f} branch_vmm_mib={:.1f} modes={} budget_mib={:.1f} picked_idx={} resident={}",
+        out.has_block_branch, out.has_blocks, double(model.branch_heap.used()) / 1048576.0, double(w.branch_non_block_bytes) / 1048576.0,
+        double(bvm) / 1048576.0, out.modes.size(), double(out.budget) / 1048576.0, out.picked.index, out.picked.resident_blocks));
+    for (std::size_t mi = 0; mi < out.modes.size(); ++mi) {
+      log("dit_mode", std::format("i={} stream_branch={} ring_mode={} qkv_chunk={} fixed_mib={:.1f} ws_mib={:.1f} ring_mib={:.1f} extra_ms={:.1f}",
+          mi, out.modes[mi].stream_branch, int(out.modes[mi].ring_mode), out.modes[mi].qkv_chunk,
+          double(out.opts[mi].fixed_bytes) / 1048576.0, double(out.opts[mi].workspace_bytes) / 1048576.0,
+          double(out.opts[mi].ring_bytes) / 1048576.0, out.opts[mi].extra_ms));
+    }
+  }
   return out;
 }
 
@@ -1280,6 +1312,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   if (has_dwd && model.weights.adaln_unpruned)
     throw std::runtime_error(
         "dwd_adapter: --dwd-adapter requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`");
+  if (has_dwd && model.weights.curve_dim != dwd::k_t_dim)
+    throw std::runtime_error(std::format(
+        "dwd_adapter: --dwd-adapter requires AdaLN curve rank {} but DiT checkpoint has adaln_t_table rank {}",
+        dwd::k_t_dim, model.weights.curve_dim));
   Buffers& b = model.buffers;
   b.video_locked = detail::is_video_locked(request);
   const int steps = int(request.sigmas.size()) - 1;
@@ -1343,9 +1379,24 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                         std::span<const coarse::Branch>(branches.data(), has_cfg ? 2 : 1), stream);
 
   std::vector<float> spectral_host_buf;
+  const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
+  std::uint64_t prev_regime = has_sigma ? lora::sigma_regime_hash(model.weights.branch_factors, evals[0].sigma) : 0;
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
     trace.refresh(ev.step, stream);
+    if (has_sigma) {
+      const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
+      if (cur_regime != prev_regime) {
+        cache.have_prev = false;
+        cache.have_prev2 = false;
+        cache.have_metric = false;
+        cache.consec_skips = 0;
+        b.qkv_stats_valid.fill(false);
+        if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+        if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
+        prev_regime = cur_regime;
+      }
+    }
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
     if (cur_no_kf != prev_no_kf) {
       auto rebind = [&](const layout::Layout& lay, __nv_bfloat16* rope, plan::Resources& res, void* state) {
@@ -1511,21 +1562,25 @@ bool has_heterogeneous_va_mask(const Request& request) noexcept {
 
 }
 
-plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
+const char* liteca_disable_reason(const StepCacheCheck& check) noexcept {
+  if (check.steps < liteca::k_min_steps) return "too_few_steps";
+  if (check.has_spectral) return "spectral_trace";
+  if (check.has_keyframe_until) return "keyframe_until";
+  if (stage_count(check.sampler) > 1) return "multi_stage_sampler";
+  if (needs_step_noise(check.sampler)) return "stochastic_sampler";
+  if (check.has_slg) return "slg";
+  if (check.has_dwd || check.has_early_stop) return "dwd_or_early_stop";
+  if (check.has_control) return "controlnet";
+  if (check.has_heterogeneous_mask) return "heterogeneous_mask";
+  if (check.has_sigma_lora) return "sigma_lora";
+  return nullptr;
+}
+
+plan::Settings effective_step_attention(const StepCacheCheck& check, const plan::Settings& attention,
+                                        bool log_disable) {
   plan::Settings out = attention;
   if (out.step_cache == plan::StepCache::liteca) {
-    const int steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0;
-    const char* reason = nullptr;
-    if (steps < liteca::k_min_steps) reason = "too_few_steps";
-    else if (request.spectral.active()) reason = "spectral_trace";
-    else if (request.layout_no_kf.rows > 0) reason = "keyframe_until";
-    else if (stage_count(request.sampler) > 1) reason = "multi_stage_sampler";
-    else if (needs_step_noise(request.sampler)) reason = "stochastic_sampler";
-    else if (request.guidance.has_slg()) reason = "slg";
-    else if (!request.dwd_adapter.empty() || request.stop_after_step > 0) reason = "dwd_or_early_stop";
-    else if (!request.control_latent.empty()) reason = "controlnet";
-    else if (has_heterogeneous_va_mask(request)) reason = "heterogeneous_mask";
-
+    const char* reason = liteca_disable_reason(check);
     if (reason != nullptr) {
       out.step_cache = plan::StepCache::off;
       if (log_disable) perf::state().note("liteca_disable", reason);
@@ -1538,10 +1593,11 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
       if (log_disable && had_reuse) perf::state().note("liteca_reuse_off", "liteca disables ref_cache and reuse");
     }
   }
-  const bool spectral_on = request.spectral.active();
-  if (request.layout_no_kf.rows > 0 || spectral_on) {
-    const bool drop_step_cache = out.step_cache == plan::StepCache::reuse ||
-                                 (spectral_on && (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor));
+  if (check.has_keyframe_until || check.has_spectral || check.has_sigma_lora) {
+    const bool drop_step_cache =
+        out.step_cache == plan::StepCache::reuse ||
+        (check.has_spectral &&
+         (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor));
     const bool dropped = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || drop_step_cache;
     out.ref_cache = plan::RefCache::off;
     out.ref_cache_mask = 0;
@@ -1549,9 +1605,12 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     out.reuse_adaptive = false;
     if (drop_step_cache) out.step_cache = plan::StepCache::off;
     if (log_disable && dropped)
-      perf::state().note("dynamic_layout_cache_disable", spectral_on ? "spectral_trace disables ref_cache and reuse" : "keyframe_until disables ref_cache and reuse");
+      perf::state().note("dynamic_layout_cache_disable",
+                         check.has_spectral     ? "spectral_trace disables ref_cache and reuse"
+                         : check.has_sigma_lora ? "sigma_lora disables ref_cache and reuse"
+                                                : "keyframe_until disables ref_cache and reuse");
   }
-  if (stage_count(request.sampler) > 1 &&
+  if (stage_count(check.sampler) > 1 &&
       (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor)) {
     out.step_cache = plan::StepCache::off;
     if (log_disable) {
@@ -1559,6 +1618,23 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     }
   }
   return out;
+}
+
+plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable,
+                                        bool has_sigma_lora) {
+  const StepCacheCheck check{
+      .steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0,
+      .sampler = request.sampler,
+      .has_dwd = !request.dwd_adapter.empty(),
+      .has_early_stop = request.stop_after_step > 0,
+      .has_control = !request.control_latent.empty(),
+      .has_spectral = request.spectral.active(),
+      .has_slg = request.guidance.has_slg(),
+      .has_keyframe_until = request.layout_no_kf.rows > 0,
+      .has_heterogeneous_mask = has_heterogeneous_va_mask(request),
+      .has_sigma_lora = has_sigma_lora,
+  };
+  return effective_step_attention(check, attention, log_disable);
 }
 
 void mask_input(const Request& request, const Latents& latents, int step, const float* x, float* x_in,
@@ -1617,14 +1693,16 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
-  const plan::Settings eff_attn = effective_step_attention(request, attention, false);
+  const plan::Settings eff_attn =
+      effective_step_attention(request, attention, false, lora::has_sigma_gate(model.weights.branch_factors));
   controlnet::prepare(model, request, eff_attn, stream);
   prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
 }
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
-  const plan::Settings eff_attn = apply_skip_reuse(effective_step_attention(request, attention, true),
-                                                   model.buffers.skip_reuse);
+  const plan::Settings eff_attn = apply_skip_reuse(
+      effective_step_attention(request, attention, true, lora::has_sigma_gate(model.weights.branch_factors)),
+      model.buffers.skip_reuse);
   const int text = detail::text_rows(request);
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const bool has_cfg = request.has_cfg();

@@ -8,6 +8,7 @@
 #include "models/h3/qkv.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
+#include <chrono>
 
 #include "core/check.h"
 #include "core/duty.h"
@@ -24,6 +25,7 @@
 #include "plan/cache.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -42,11 +44,11 @@ constexpr float k_audio_pin = 1.f;
 constexpr int k_mask_levels = 32;
 constexpr std::size_t k_row_mod_threshold = 16;
 
-void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix) {
-  out.push_back({prefix + "attn.qkv_proj", 3 * k_inner, hidden});
-  out.push_back({prefix + "attn.out_proj", hidden, k_inner});
-  out.push_back({prefix + "mlp.fc1", 2 * ffn, hidden});
-  out.push_back({prefix + "mlp.fc2", hidden, ffn});
+void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix, bool step_invariant = false) {
+  out.push_back({prefix + "attn.qkv_proj", 3 * k_inner, hidden, 0, lora::BranchKind::kernel, false, 0, step_invariant});
+  out.push_back({prefix + "attn.out_proj", hidden, k_inner, 0, lora::BranchKind::kernel, false, 0, step_invariant});
+  out.push_back({prefix + "mlp.fc1", 2 * ffn, hidden, 0, lora::BranchKind::kernel, false, 0, step_invariant});
+  out.push_back({prefix + "mlp.fc2", hidden, ffn, 0, lora::BranchKind::kernel, false, 0, step_invariant});
 }
 
 void require_audio_stream(bool available) {
@@ -304,7 +306,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
         hoisted_xq = qkv_lin.quantize_norm_into(ac, norm1, h, 0, n, xq_ws, qkv_hooks.tap_slot);
         if (n > 0)
           lora::branch_down_packed(qkv_lin.branch, hoisted_xq.plain.data, n, hidden,
-                                   static_cast<__nv_bfloat16*>(mid_ws.data), stream);
+                                   static_cast<__nv_bfloat16*>(mid_ws.data), stream, ac.sigma_dev);
         hoisted_xq.plain = {};
       }
       hoisted_mid = static_cast<const __nv_bfloat16*>(mid_ws.data);
@@ -508,6 +510,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
                          net.heap.stream_uploader());
     control_ring->prefetch();
   }
+  std::optional<PinnedUploader> ring_fallback_uploader;
   std::optional<Ring> ring;
   const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
   const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
@@ -516,11 +519,19 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
     if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
     PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
+    if (!ring_up && std::getenv("TELA_RING_FALLBACK") != nullptr) { ring_fallback_uploader.emplace("ring_fallback"); ring_up = &*ring_fallback_uploader; }
+    std::fprintf(stderr, "[tela:blk] ring construct\n"); std::fflush(stderr);
     ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
+    std::fprintf(stderr, "[tela:blk] ring prefetch begin pieces=%zu slots=%d resident=%d\n", model.stream_pieces.copies.size(), 2, model.resident_blocks); std::fflush(stderr);
     ring->prefetch();
+    std::fprintf(stderr, "[tela:blk] ring prefetch done\n"); std::fflush(stderr);
   }
   gpu::PaceWindow pace_window;
+  const auto blk_clock = std::chrono::steady_clock::now();
+  double res_ms = 0.0, stream_ms = 0.0;
   for (int block = 0; block < block_count; ++block) {
+    const auto block_t0 = std::chrono::steady_clock::now();
+    if (block < 6 || block % 10 == 0) { std::fprintf(stderr, "[tela:blk] block=%d/%d\n", block, block_count); std::fflush(stderr); }
     const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
     if (skip_blk) {
@@ -536,6 +547,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
       run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
     } else if (linear_2slot) {
       const int p_base = (block - model.resident_blocks) * 4;
+      if (block >= 20) { std::fprintf(stderr, "[tela:blk] CALL streamed linear block=%d pbase=%d\n", block, p_base); std::fflush(stderr); }
       run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
     } else {
       auto guard = ring->lease(block - model.resident_blocks);
@@ -563,11 +575,22 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
       }
     }
     gpu::pace(stream);
+    {
+      const double bms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - block_t0).count();
+      if (block < model.resident_blocks) res_ms += bms; else stream_ms += bms;
+    }
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
       model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
     }
   }
+  const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - blk_clock).count();
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const double synced_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - blk_clock).count();
+  std::fprintf(stderr, "[tela:blktime] resident=%d streamed=%d res_ms=%.1f stream_ms=%.1f total_ms=%.1f synced_ms=%.1f rows=%d\n",
+               model.resident_blocks, block_count - model.resident_blocks, res_ms, stream_ms, total_ms, synced_ms,
+               int(layout.plan.rows));
+  std::fflush(stderr);
 }
 
 void run_dit_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
@@ -608,7 +631,7 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   const float sigma = view.sigmas.video;
   const auto video = std::find_if(layout.segments.begin(), layout.segments.end(),
                                   [](const layout::Segment& segment) { return segment.kind == layout::Kind::video; });
-  const float* curve = b.curve + std::size_t(eval_idx) * b.timesteps * curve_dim;
+  const float* curve = b.curve + std::size_t(eval_idx) * b.timesteps * w.curve_dim;
   if (capture != nullptr) {
     const int v_rows = video->end - video->begin;
     const __nv_bfloat16* vh = b.h + std::size_t(layout.engine_row[video->begin]) * hidden;
@@ -616,11 +639,11 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
       CUDA_CHECK(cudaMemcpyAsync(capture->video_h, vh, std::size_t(v_rows) * hidden * sizeof(__nv_bfloat16),
                                  cudaMemcpyDeviceToDevice, stream));
     if (capture->t_emb)
-      CUDA_CHECK(cudaMemcpyAsync(capture->t_emb, curve + std::size_t(mod.video_t) * curve_dim,
-                                 std::size_t(curve_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(capture->t_emb, curve + std::size_t(mod.video_t) * w.curve_dim,
+                                 std::size_t(w.curve_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
   norm::project_adaln(curve, int(mod.timesteps.size()), w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden, b.head_adaln,
-                      stream);
+                      stream, w.curve_dim);
   if (b.video_locked) {
     CUDA_CHECK(cudaMemcpyAsync(denoised, x_in, b.latents.video_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   } else {
@@ -849,7 +872,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
 }
 
-H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
+H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps, int adaln_rank) {
+  if (adaln_rank < 1 || adaln_rank > hidden)
+    throw std::invalid_argument("linears_for: adaln_rank must be in [1, " + std::to_string(hidden) + "]");
   H3Linears h{};
   h.all.reserve(264);
   h.block_gemms_begin = 0;
@@ -860,23 +885,23 @@ H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
   h.block_adalns_begin = h.all.size();
   for (int block = 0; block < block_count; ++block) {
     h.all.push_back({"diffusion_model.blocks." + std::to_string(block) + ".adaln_proj.linear",
-                     6 * modalities * hidden, curve_dim, 0, lora::BranchKind::shadow_fold, true, k_time_out_dim});
+                     6 * modalities * hidden, adaln_rank, 0, lora::BranchKind::shadow_fold, true, k_time_out_dim});
   }
   h.block_adalns_count = h.all.size() - h.block_adalns_begin;
 
   h.refiner_gemms_begin = h.all.size();
   for (int block = 0; block < refiner_block_count; ++block)
-    add_block_linears(h.all, "diffusion_model.token_refiner.blocks." + std::to_string(block) + ".");
+    add_block_linears(h.all, "diffusion_model.token_refiner.blocks." + std::to_string(block) + ".", true);
   h.refiner_gemms_count = h.all.size() - h.refiner_gemms_begin;
 
   h.condition_idx = h.all.size();
-  h.all.push_back({"diffusion_model.condition_proj", hidden, text_dim, 0, lora::BranchKind::kernel, true});
+  h.all.push_back({"diffusion_model.condition_proj", hidden, text_dim, 0, lora::BranchKind::kernel, true, 0, true});
 
   h.head_io_begin = h.all.size();
   h.all.push_back({"diffusion_model.video_patch_proj", hidden, video_in, 0, lora::BranchKind::shadow_fold, true});
   if (has_audio)
     h.all.push_back({"diffusion_model.audio_patch_proj", hidden, audio_in, 0, lora::BranchKind::shadow_fold, true});
-  h.all.push_back({"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
+  h.all.push_back({"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, adaln_rank, 0,
                    lora::BranchKind::shadow_fold, true, k_time_out_dim});
   const int v_steps = std::max(1, pdd_steps);
   h.all.push_back({"diffusion_model.final_layer.video_out", v_steps * video_in, hidden, video_in,
@@ -893,11 +918,12 @@ H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
 H3Linears linears_for(const Safetensors& ckpt) {
   bool has_audio = true;
   const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);
-  return linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+  const int adaln_rank = probe_checkpoint_curve_dim(ckpt, ckpt.path());
+  return linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1, adaln_rank);
 }
 
 H3Linears linears_for(const Weights& w) {
-  return linears_for(w.has_audio, w.head.pdd_steps, w.has_audio ? w.head.pdd_audio_steps : 1);
+  return linears_for(w.has_audio, w.head.pdd_steps, w.has_audio ? w.head.pdd_audio_steps : 1, w.curve_dim);
 }
 
 std::vector<lora::Linear> linears() { return linears_for().all; }
@@ -1069,10 +1095,13 @@ namespace {
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
                     const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base, LiteCaPass* liteca) {
+  if (at.block >= 20) { std::fprintf(stderr, "[tela:rb] ENTER impl block=%d ring=%d pbase=%d\n", at.block, linear_ring ? 1 : 0, linear_p_base); std::fflush(stderr); }
   Buffers& b = model.buffers;
   const Weights& w = model.weights;
   const gpu::Precision& precision = model.profile.precision;
+  if (at.block >= 18) { std::fprintf(stderr, "[tela:rb] pre-begin block=%d\n", at.block); std::fflush(stderr); }
   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
+  if (at.block >= 18) { std::fprintf(stderr, "[tela:rb] post-begin block=%d rows=%d reuse=%d\n", at.block, rows.active_rows, int(rows.reuse)); std::fflush(stderr); }
   const int n = rows.active_rows;
   const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
   const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
@@ -1085,7 +1114,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const std::int32_t* row_mod =
       b.row_mod ? (b.use_step_staging ? b.step_row_mod : (b.row_mod + std::size_t(at.step) * b.row_mod_stride))
                 : nullptr;
-  const float* curve = b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * curve_dim);
+  const float* curve =
+      b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * w.curve_dim);
 
   Block block = block_in;
   auto bind_slot = [&](int j, linear::Weight& dst, const linear::Weight& src, const std::byte* base,
@@ -1105,6 +1135,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     if (at.block >= block_count) throw std::logic_error("run_block: only DiT blocks stream through the linear ring");
     if (!b.block_hdr_stage) throw std::logic_error("run_block: block_hdr_stage not prepared for linear_2slot");
     const std::size_t header_bytes = w.block_span[at.block].header_bytes;
+    std::fprintf(stderr, "[tela:rb] pre-lease block=%d pbase=%d\n", at.block, linear_p_base); std::fflush(stderr);
     g0 = linear_ring->lease(linear_p_base + 0);
     CUDA_CHECK(cudaMemcpyAsync(b.block_hdr_stage, g0.ptr, header_bytes, cudaMemcpyDeviceToDevice, stream));
     block = rebase_block_header(block_in, model.heap.base_address() + w.block_offset[at.block],
@@ -1114,7 +1145,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   }
 
   constexpr int stride = 6 * hidden;
-  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
+  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream,
+                      w.curve_dim);
   const float* table = b.adaln;
   const linear::Format blk_fmt = block.format;
   const linear::Path blk_path = path_for(blk_fmt, precision.linear);
@@ -1150,6 +1182,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   if (is_tp2) tp2_profile_mark(*model.tp2_ref, model.tp_rank, at.block, 0, stream);
   {
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
+    ac.sigma_dev = b.step_sigma;
     if (b.qkv_chunk > 0 && fused_quant)
       run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
     else
@@ -1182,6 +1215,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                     .on_y_chunk_ctx = tp2_sdma ? &out_sdma_ctx : nullptr};
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
+    oc.sigma_dev = b.step_sigma;
     if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
     else {
       out_lin.forward(oc, attn_t, y_t, out_hooks);
@@ -1221,6 +1255,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                  .on_y_chunk_ctx = tp2_sdma ? &mlp_sdma_ctx : nullptr};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
+    mc.sigma_dev = b.step_sigma;
     if (fuse_gate) {
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
     } else if (is_tp2) {
@@ -1304,12 +1339,43 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
 
   auto stage_vec = [&](bf16* dst, const bf16* src, int count) -> const bf16* {
     if (!offloaded) return src;
+#if defined(TELA_ROCM)
+    std::fprintf(stderr, "[tela:refdbg] vec count=%d\n", count); std::fflush(stderr);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpy(dst, src, std::size_t(count) * sizeof(bf16), cudaMemcpyHostToDevice));
+#else
     CUDA_CHECK(cudaMemcpyAsync(dst, src, std::size_t(count) * sizeof(bf16), cudaMemcpyHostToDevice, stream));
+#endif
     return dst;
   };
+  int g_stage_calls = 0;
   auto stage_w = [&](const linear::Weight& hw, std::byte* dst) {
     if (!offloaded) return hw;
-    CUDA_CHECK(cudaMemcpyAsync(dst, hw.codes, linear::weight_bytes(format, hw.rows, hw.cols), cudaMemcpyHostToDevice, stream));
+    const std::size_t wb = linear::weight_bytes(format, hw.rows, hw.cols);
+#if defined(TELA_ROCM)
+    int sc = ++g_stage_calls;
+    std::fprintf(stderr, "[tela:refdbg] enter call=%d bytes=%zu\n", sc, wb); std::fflush(stderr);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::fprintf(stderr, "[tela:refdbg] synced call=%d\n", sc); std::fflush(stderr);
+    // ROCm: host weights are registered in slices; a single hipMemcpy spanning several
+    // cudaHostRegister slices fails (invalid argument) or stalls. Bounce through one
+    // cudaHostAlloc staging buffer (a single registration) so every H2D copy is valid.
+    constexpr std::size_t kCopyChunk = std::size_t(16) << 20;
+    static std::byte* stage_buf = nullptr;
+    if (!stage_buf) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&stage_buf), kCopyChunk, cudaHostAllocDefault));
+    for (std::size_t off = 0; off < wb; off += kCopyChunk) {
+      const std::size_t chunk = std::min(kCopyChunk, wb - off);
+      std::memcpy(stage_buf, static_cast<const std::byte*>(hw.codes) + off, chunk);
+      const cudaError_t ce = cudaMemcpy(static_cast<std::byte*>(dst) + off, stage_buf, chunk, cudaMemcpyHostToDevice);
+      if (ce != cudaSuccess) {
+        std::fprintf(stderr, "[tela:refdbg] FAIL off=%zu chunk=%zu wb=%zu err=%d %s\n", off, chunk, wb, int(ce),
+                     cudaGetErrorString(ce));
+        CUDA_CHECK(ce);
+      }
+    }
+#else
+    CUDA_CHECK(cudaMemcpyAsync(dst, hw.codes, wb, cudaMemcpyHostToDevice, stream));
+#endif
     linear::Weight dw = hw;
     dw.codes = dst;
     return dw;
@@ -1334,7 +1400,9 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
                             .rows = rows, .heads = heads, .device = gpu::device(model.profile.facts),
                             .path = model.profile.precision.dense, .workspace = ws.data, .workspace_bytes = ws.bytes,
                             .out = attn_ptr};
+      std::fprintf(stderr, "[tela:refdbg] attend launch\n"); std::fflush(stderr);
       attn::attend(args, plan, stream);
+      std::fprintf(stderr, "[tela:refdbg] attend done\n"); std::fflush(stderr);
     }
     {
       auto s = oc.scope();
@@ -1362,6 +1430,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     nn::add_gated(mc, g_one, y_t);
   }
   refiner_norm(w.refiner_norm, b, (apply_dial && b.dial_shift) ? b.dial_shift : b.zeros).forward(ac, x, {text, rows, hidden});
+  std::fprintf(stderr, "[tela:refdbg] run_refiner returned\n"); std::fflush(stderr);
 }
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
@@ -1387,6 +1456,7 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
   const StepView view = view_override ? *view_override : step_view(request, eval);
   const Modulation mod =
       assign_modulation(request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion));
+  if (b.step_sigma != nullptr) lora::set_sigma(b.step_sigma, view.sigmas.video, stream);
   embed_layout_inputs(w, b, request, view, x_in, stream);
   LiteCaPass* active_liteca = (skip_block_mask == 0) ? liteca : nullptr;
   if (active_liteca != nullptr && active_liteca->skip) {

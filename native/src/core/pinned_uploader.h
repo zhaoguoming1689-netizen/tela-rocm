@@ -127,6 +127,7 @@ class PinnedUploader {
   int slot_ = 0;
   bool gpu_init_attempted_ = false;
   std::atomic<bool> ready_{false};
+  std::atomic<bool> fallback_logged_{false};
   std::unique_ptr<Pinned> host_bounce_;
   std::size_t host_bounce_payload_bytes_ = 0;
   std::vector<std::thread> workers_;
